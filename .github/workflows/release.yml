@@ -1,0 +1,131 @@
+name: Release APK
+
+on:
+  push:
+    branches: ['**']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # Runs only for commits whose message contains [vX.Y] or [vX.Y.Z]
+    if: contains(github.event.head_commit.message, '[v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Parse version from commit message
+        id: ver
+        env:
+          MSG: ${{ github.event.head_commit.message }}
+        run: |
+          re='\[v([0-9]+)\.([0-9]+)(\.([0-9]+))?\]'
+          if [[ "$MSG" =~ $re ]]; then
+            MAJOR="${BASH_REMATCH[1]}"; MINOR="${BASH_REMATCH[2]}"; PATCH="${BASH_REMATCH[4]:-0}"
+            NAME="${MAJOR}.${MINOR}"
+            if [ -n "${BASH_REMATCH[4]}" ]; then NAME="${NAME}.${PATCH}"; fi
+            CODE=$(( MAJOR*10000 + MINOR*100 + PATCH ))
+            {
+              echo "valid=true"
+              echo "name=$NAME"
+              echo "code=$CODE"
+            } >> "$GITHUB_OUTPUT"
+            echo "Building version $NAME (code $CODE)"
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "No valid [vX.Y] tag in commit message; skipping."
+          fi
+
+      - name: Set up JDK 17
+        if: steps.ver.outputs.valid == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        if: steps.ver.outputs.valid == 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        if: steps.ver.outputs.valid == 'true'
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle (no wrapper needed)
+        if: steps.ver.outputs.valid == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Decode keystore
+        if: steps.ver.outputs.valid == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        if: steps.ver.outputs.valid == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle :app:assembleRelease \
+            -PappVersionName="${{ steps.ver.outputs.name }}" \
+            -PappVersionCode="${{ steps.ver.outputs.code }}" \
+            --no-daemon --stacktrace
+
+      - name: Locate and rename APK
+        if: steps.ver.outputs.valid == 'true'
+        id: apk
+        run: |
+          SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          DST="xledit-v${{ steps.ver.outputs.name }}.apk"
+          cp "$SRC" "$DST"
+          echo "path=$DST" >> "$GITHUB_OUTPUT"
+
+      - name: Verify signature
+        if: steps.ver.outputs.valid == 'true'
+        run: |
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort | tail -n 1)
+          "$APKSIGNER" verify --print-certs "${{ steps.apk.outputs.path }}"
+
+      - name: Upload APK artifact
+        if: steps.ver.outputs.valid == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xledit-v${{ steps.ver.outputs.name }}
+          path: ${{ steps.apk.outputs.path }}
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.valid == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.name }}
+          name: xledit v${{ steps.ver.outputs.name }}
+          files: ${{ steps.apk.outputs.path }}
+          generate_release_notes: true
+
+      - name: Upload build reports on failure
+        if: failure() && steps.ver.outputs.valid == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            app/build/reports/**
+            app/build/outputs/mapping/**
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"

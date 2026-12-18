@@ -46,11 +46,16 @@ class WorkingCopyStore(private val context: Context) {
 
             val payload = json.encodeToString(WorkingCopyEnvelope(revision = revision, workbook = workbook))
             FileOutputStream(tmp).use { fos ->
-                GZIPOutputStream(fos).use { gzip ->
+                val gzip = GZIPOutputStream(fos)
+                try {
                     gzip.write(payload.toByteArray(Charsets.UTF_8))
                     gzip.finish()
+                    gzip.flush()
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                } finally {
+                    gzip.close()
                 }
-                fos.fd.sync()
             }
             if (target.exists()) {
                 runCatching { target.copyTo(bak, overwrite = true) }

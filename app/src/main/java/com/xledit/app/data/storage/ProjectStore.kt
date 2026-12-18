@@ -67,7 +67,8 @@ class ProjectStore(private val context: Context) {
             val tmp = File(projectsDir, "index.json.tmp")
             FileOutputStream(tmp).use { fos ->
                 fos.write(encoded.toByteArray(Charsets.UTF_8))
-                fos.fd.sync()
+                fos.flush()
+                runCatching { fos.fd.sync() }
             }
             if (indexFile.exists()) {
                 runCatching { indexFile.copyTo(backupFile, overwrite = true) }
